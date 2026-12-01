@@ -179,7 +179,7 @@ class C128SidecarComponent(TreeComponent):
         insert_result: Optional[InsertResult] = None,
         pool_storage_result: Optional[PoolTransferResult] = None,
     ) -> None:
-        """Publish each prefetched C128 page at its block endpoint.
+        """Publish the prefetched C128 pages along the inserted path.
 
         All-or-nothing on the block verdict so every TP rank ends with the same
         tree.
@@ -203,8 +203,6 @@ class C128SidecarComponent(TreeComponent):
             and insert_result.inserted_host_node is not None
             else None
         )
-        group_tokens = self._group_tokens()
-        start = self._node_depth(anchor)
         if target is None or blocks_required == 0 or loaded_blocks < blocks_required:
             cache_actions.append(
                 FreeComponentHostSlot([host_indices], component_type=ct)
@@ -212,35 +210,42 @@ class C128SidecarComponent(TreeComponent):
             return
         # The staged pages still cover the original span, even when insert_host
         # found that another request had already published part of its prefix.
-        duplicates = []
+        group_tokens = self._group_tokens()
+        first_block = self._node_depth(anchor) // group_tokens
+        node_end = self._node_depth(target)
         host_lru = self.tree_core.host_lru_lists[ct]
         node = target
-        for block in range(blocks_required, 0, -1):
-            boundary = start + block * group_tokens
-            node = self._ensure_boundary_node(node, boundary, cache_actions)
-            page = host_indices[
-                (block - 1) * kernel_page_size : block * kernel_page_size
-            ]
-            cd = node.component_data[ct]
-            if cd.host_value is not None:
-                duplicates.append(page)
-                continue
-            cd.host_value = page.clone()
-            if cd.value is None and not host_lru.in_list(node):
-                host_lru.insert_mru(node)
-        if duplicates:
-            cache_actions.append(FreeComponentHostSlot(duplicates, component_type=ct))
+        while node is not anchor:
+            node_start = node_end - len(node.key)
+            lo = node_start // group_tokens - first_block
+            hi = node_end // group_tokens - first_block
+            if lo < hi:
+                pages = host_indices[lo * kernel_page_size : hi * kernel_page_size]
+                cd = node.component_data[ct]
+                if cd.host_value is None:
+                    # Publish the fetched slots on the node and refresh eviction state.
+                    cd.host_value = pages.clone()
+                    if cd.value is None and not host_lru.in_list(node):
+                        host_lru.insert_mru(node)
+                else:
+                    cache_actions.append(
+                        FreeComponentHostSlot([pages], component_type=ct)
+                    )
+            node, node_end = node.parent, node_start
 
     def create_match_validator(
         self, match_device_only: bool = False
     ) -> Callable[[UnifiedTreeNode], bool]:
-        # Pages attach only to full-group endpoints. A host-backed endpoint is a
+        # Matches stop at full-group endpoints. A host-backed endpoint is a
         # valid match unless match_device_only requires device residency.
+        group_tokens = self._group_tokens()
+
         def _valid(node: UnifiedTreeNode) -> bool:
             cd = node.component_data[self.component_type]
-            if match_device_only:
-                return cd.value is not None
-            return cd.value is not None or cd.host_value is not None
+            available = cd.value is not None or (
+                not match_device_only and cd.host_value is not None
+            )
+            return available and self._node_depth(node) % group_tokens == 0
 
         return _valid
 
@@ -263,12 +268,50 @@ class C128SidecarComponent(TreeComponent):
     def finalize_match_result_in_cache(
         self, params: MatchPrefixParams, result: MatchResult
     ) -> MatchResult:
+        result = self._expose_matched_page_boundaries(params, result)
         req = params.req
         if req is None:
             return result
 
         pages = self._collect_device_pages(result.best_match_node)
         self.cache.req_to_token_pool.set_c128_prefix_pages(req, pages)
+        return result
+
+    def _expose_matched_page_boundaries(
+        self, params: MatchPrefixParams, result: MatchResult
+    ) -> MatchResult:
+        last_visited = result.last_visited_node_id
+        if last_visited is None or last_visited == result.last_device_node:
+            return result
+
+        # A match can stop inside a group on a node that also owns earlier,
+        # complete pages. Expose only the last complete page on that node.
+        group_tokens = self._group_tokens()
+        node = self.tree_core.node_by_id(last_visited)
+        node_end = result.full_kv_hit_length
+        find_host_boundary = True
+        split = False
+        actions: list[CacheAction | ComponentAction] = []
+        while node.parent is not None and node.id != result.last_device_node:
+            parent = node.parent
+            node_start = node_end - len(node.key)
+            if node.id == result.best_match_node:
+                find_host_boundary = False
+            block_end = node_end // group_tokens * group_tokens
+            cd = node.component_data[self.component_type]
+            if node_start < block_end < node_end and (
+                cd.value is not None
+                or (find_host_boundary and cd.host_value is not None)
+            ):
+                self._ensure_boundary_node(node, block_end, actions)
+                split = True
+            node, node_end = parent, node_start
+
+        if not split:
+            return result
+        self.cache._apply_cache_actions(actions)
+        result = self.tree_core.match_prefix(params)
+        self.cache._apply_cache_actions(result.cache_actions)
         return result
 
     def finalize_match_result_in_tree_core(
@@ -402,11 +445,50 @@ class C128SidecarComponent(TreeComponent):
     def redistribute_on_node_split(
         self, new_parent: UnifiedTreeNode, child: UnifiedTreeNode
     ) -> None:
-        # Every stored value belongs to the old child's end boundary. Splitting
-        # inside that group leaves the page on the child.
+        # Each C128 page belongs to the node containing its end boundary.
+        # Splitting inside a group leaves that page on the child.
         ct = self.component_type
-        new_parent.component_data[ct].session_ref = child.component_data[ct].session_ref
-        assert new_parent.component_data[ct].session_ids is None
+        parent_cd = new_parent.component_data[ct]
+        child_cd = child.component_data[ct]
+        parent_cd.session_ref = child_cd.session_ref
+        assert parent_cd.session_ids is None
+        if child_cd.value is None and child_cd.host_value is None:
+            return
+
+        group_tokens = self._group_tokens()
+        split = self._node_depth(new_parent)
+        start = split - len(new_parent.key)
+        prefix_pages = split // group_tokens - start // group_tokens
+        if prefix_pages == 0:
+            return
+
+        if child_cd.value is not None:
+            pages = child_cd.value
+            parent_cd.value = pages[:prefix_pages].clone()
+            if prefix_pages == pages.numel():
+                child_cd.value = None
+                device_lru = self.tree_core.lru_lists[ct]
+                device_lru.insert_after(child, new_parent)
+                device_lru.remove_node(child)
+            else:
+                child_cd.value = pages[prefix_pages:].clone()
+
+        if child_cd.host_value is not None:
+            slots = child_cd.host_value
+            prefix_slots = prefix_pages * self.block_pages()
+            parent_cd.host_value = slots[:prefix_slots].clone()
+            if prefix_slots == slots.numel():
+                child_cd.host_value = None
+            else:
+                child_cd.host_value = slots[prefix_slots:].clone()
+            host_lru = self.tree_core.host_lru_lists[ct]
+            if parent_cd.value is None:
+                if host_lru.in_list(child):
+                    host_lru.insert_after(child, new_parent)
+                else:
+                    host_lru.insert_mru(new_parent)
+            if child_cd.host_value is None and host_lru.in_list(child):
+                host_lru.remove_node(child)
 
     def evict_component(
         self,
@@ -504,18 +586,16 @@ class C128SidecarComponent(TreeComponent):
             # pin it anyway.
             if cd.host_value is None and not self.tree_core.is_write_back:
                 return result
+            # The receipt pins the original node even if a split moves its pages.
+            result.set_lock_uuid(self.component_type, None, lock_host=True)
             cd.host_lock_ref += 1
             self.tree_core._update_evictable_leaf_sets(node)
         return result
 
     def release_component_lock(self, node, params, lock_host=False) -> None:
-        if lock_host:
+        if lock_host and self.component_type in params.component_host_lock_uuids:
             cd = node.component_data[self.component_type]
-            if cd.host_lock_ref == 0:
-                return
-            # Mirror of `acquire`. write_back uses a pure counter.
-            if cd.host_value is None and not self.tree_core.is_write_back:
-                return
+            assert cd.host_lock_ref > 0
             cd.host_lock_ref -= 1
             self.tree_core._update_evictable_leaf_sets(node)
 
@@ -730,11 +810,10 @@ class C128SidecarComponent(TreeComponent):
                 n = self.tree_core.node_by_id(nid)
                 cd = n.component_data[ct]
                 n_len = len(cd.host_value)
-                # Each page occupies P consecutive expanded slots; ``// P`` yields
-                # P copies of the page id, so unique() recovers the distinct page
-                # ids (the allocator's retain_c128_pages does NOT dedup).
-                page_ids = torch.unique(
-                    device_indices[offset : offset + n_len] // page_size
+                # Each page occupies P consecutive expanded slots. Take the first
+                # slot of each page to recover the page ids in load-back order.
+                page_ids = (
+                    device_indices[offset : offset + n_len : page_size] // page_size
                 )
                 # Once retained, tree eviction releases these pages.
                 # The controller frees them only on rollback before commit.
